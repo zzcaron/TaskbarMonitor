@@ -21,11 +21,18 @@ OFFSET_X_MAX = 800
 DOCK_POSITIONS = ("right", "left")
 DEFAULT_OFFSET_X_BY_DOCK = {"right": -4, "left": 0}
 
+# 高温告警阈值范围（℃）与字体缩放白名单
+TEMP_WARN_MIN = 50
+TEMP_WARN_MAX = 100
+FONT_SCALES = (0.9, 1.0, 1.1, 1.2)
+
 # 默认配置项
 DEFAULT_CONFIG = {
     "bg_style": "transparent",        # 背景风格: "transparent" 或 "capsule"
     "theme_mode": "auto",             # 主题模式: "auto" (跟随系统任务栏) / "dark" (深色任务栏用浅字) / "light" (浅色任务栏用深字)
     "enable_shadow": True,            # 是否开启文字微投影（确保透明背景下清晰可读）
+    "font_scale": 1.0,                # 监控条字体缩放比例: 0.9 / 1.0 / 1.1 / 1.2
+    "temp_warn_threshold": 75,        # CPU/GPU 高温变红告警阈值（℃）
     "show_net": True,                 # 是否显示网络流速
     "show_disk": True,                # 是否显示磁盘读写
     "show_cpu": True,                 # 是否显示 CPU 占用与温度
@@ -128,6 +135,20 @@ def sanitize_config(raw_cfg: dict) -> dict:
         cfg["offset_x"] = max(OFFSET_X_MIN, min(OFFSET_X_MAX, offset_x))
     except (TypeError, ValueError):
         cfg["offset_x"] = DEFAULT_CONFIG["offset_x"]
+
+    try:
+        temp_warn = int(cfg.get("temp_warn_threshold", DEFAULT_CONFIG["temp_warn_threshold"]))
+        cfg["temp_warn_threshold"] = max(TEMP_WARN_MIN, min(TEMP_WARN_MAX, temp_warn))
+    except (TypeError, ValueError):
+        cfg["temp_warn_threshold"] = DEFAULT_CONFIG["temp_warn_threshold"]
+
+    try:
+        scale = round(float(cfg.get("font_scale", DEFAULT_CONFIG["font_scale"])), 2)
+        if scale not in FONT_SCALES:
+            scale = min(FONT_SCALES, key=lambda s: abs(s - scale))
+        cfg["font_scale"] = scale
+    except (TypeError, ValueError):
+        cfg["font_scale"] = DEFAULT_CONFIG["font_scale"]
 
     return cfg
 

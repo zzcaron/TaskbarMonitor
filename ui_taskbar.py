@@ -23,20 +23,22 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 from PyQt5.QtCore import QEvent, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QPainter
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter
 
 from autostart import is_autostart_enabled, set_autostart
 from config import (
     DEFAULT_CONFIG,
     DEFAULT_OFFSET_X_BY_DOCK,
     DISPLAY_KEYS,
+    FONT_SCALES,
     OFFSET_X_MAX,
     OFFSET_X_MIN,
     load_config,
     sanitize_config,
     save_config,
 )
-from monitor import format_bytes_speed
+from logger import get_log_file_path
+from monitor import format_bytes_speed, is_user_admin
 from taskbar_helper import (
     calculate_window_rect,
     ensure_topmost,
@@ -50,12 +52,15 @@ from taskbar_helper import (
     is_taskbar_light_theme,
     is_taskbar_retracted,
     move_window_phys,
+    open_file_in_shell,
     open_task_manager,
     round_phys,
     set_exclude_from_capture,
     setup_taskbar_window_style,
 )
 from ui_settings import SettingsDialog
+from updater import trigger_update_check
+from version import RELEASE_TAG
 
 # 深色/浅色任务栏双套高可读配色表
 PALETTES = {
@@ -95,28 +100,63 @@ PALETTES = {
     },
 }
 
-MENU_STYLESHEET = """
-    QMenu {
-        background-color: #202024;
-        color: #ffffff;
-        border: 1px solid #3e3e42;
-        padding: 4px;
-        font-family: 'Segoe UI', 'Microsoft YaHei UI';
-        font-size: 12px;
-    }
-    QMenu::item {
-        padding: 6px 24px 6px 12px;
-        border-radius: 3px;
-    }
-    QMenu::item:selected {
-        background-color: #0984e3;
-    }
-    QMenu::separator {
-        height: 1px;
-        background-color: #3e3e42;
-        margin: 4px 0px;
-    }
-"""
+def build_menu_stylesheet(palette_key: str = "dark") -> str:
+    """按浅/深色任务栏主题生成上下文与托盘菜单样式表。"""
+    if palette_key == "light":
+        return """
+            QMenu {
+                background-color: #f8fafc;
+                color: #0f172a;
+                border: 1px solid #cbd5e1;
+                padding: 4px;
+                font-family: 'Segoe UI', 'Microsoft YaHei UI';
+                font-size: 12px;
+            }
+            QMenu::item {
+                padding: 6px 24px 6px 12px;
+                border-radius: 3px;
+            }
+            QMenu::item:selected {
+                background-color: #0284c7;
+                color: #ffffff;
+            }
+            QMenu::item:disabled {
+                color: #94a3b8;
+            }
+            QMenu::separator {
+                height: 1px;
+                background-color: #e2e8f0;
+                margin: 4px 0px;
+            }
+        """
+    return """
+        QMenu {
+            background-color: #202024;
+            color: #ffffff;
+            border: 1px solid #3e3e42;
+            padding: 4px;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 12px;
+        }
+        QMenu::item {
+            padding: 6px 24px 6px 12px;
+            border-radius: 3px;
+        }
+        QMenu::item:selected {
+            background-color: #0984e3;
+        }
+        QMenu::item:disabled {
+            color: #6b7280;
+        }
+        QMenu::separator {
+            height: 1px;
+            background-color: #3e3e42;
+            margin: 4px 0px;
+        }
+    """
+
+
+MENU_STYLESHEET = build_menu_stylesheet("dark")
 
 
 class MetricItem(QWidget):
@@ -234,12 +274,14 @@ class TaskbarMonitorWidget(QWidget):
 
     config_changed = pyqtSignal(dict)
 
-    def __init__(self, initial_cfg=None, parent=None):
+    def __init__(self, initial_cfg=None, parent=None, relaunch_admin_callback=None):
         super().__init__(parent)
 
         self.cfg = sanitize_config(initial_cfg) if initial_cfg is not None else load_config()
         self.dock_position = self.cfg.get("dock_position", DEFAULT_CONFIG["dock_position"])
         self.offset_x = self.cfg.get("offset_x", DEFAULT_CONFIG["offset_x"])
+        self._relaunch_admin_callback = relaunch_admin_callback
+        self._is_admin = is_user_admin()
         self.drag_start_pos = None
         self._drag_press_global = None
         self._drag_press_cursor_phys = None
@@ -289,6 +331,10 @@ class TaskbarMonitorWidget(QWidget):
         if mode in ("dark", "light"):
             return mode
         return "light" if is_taskbar_light_theme() else "dark"
+
+    def get_active_palette_key(self) -> str:
+        """返回当前实际生效的深/浅色调色板键名（'dark' 或 'light'）。"""
+        return self._active_palette_key
 
     def changeEvent(self, event):
         """防止按 Win+D 或点击任务栏时被系统最小化。"""
@@ -422,34 +468,74 @@ class TaskbarMonitorWidget(QWidget):
             self.item_ram_val,
         ]
 
+    def _measure_font_metrics(self, pixel_size: int) -> QFontMetrics:
+        """使用与 QSS 渲染一致的字体与像素字号构造度量器。"""
+        font = QFont("Segoe UI Variable Display")
+        font.setPixelSize(int(pixel_size))
+        font.setBold(True)
+        return QFontMetrics(font)
+
+    def _compute_column_widths(self, title_px: int, value_px: int) -> dict:
+        """
+        基于 QFontMetrics 预计算各列分级定宽槽位：
+        完整容纳 999.9 MB/s、100% 99℃、128.4G 等极端数值且绝不随网速实时跳宽抖动。
+        """
+        t_fm = self._measure_font_metrics(title_px)
+        v_fm = self._measure_font_metrics(value_px)
+        spacing = 4
+        pad = 4
+
+        def _slot(titles, sample_val, min_title_w, min_col_w):
+            title_w = max(min_title_w, max(t_fm.horizontalAdvance(t) for t in titles) + 2)
+            val_w = v_fm.horizontalAdvance(sample_val) + pad
+            col_w = max(min_col_w, title_w + spacing + val_w)
+            return title_w, col_w
+
+        net_t, net_w = _slot(("↑", "↓"), "999.9 MB/s", 12, 78)
+        disk_t, disk_w = _slot(("读", "写"), "999.9 MB/s", 16, 84)
+        chip_t, chip_w = _slot(("CPU", "GPU"), "100% 99℃", 28, 96)
+        ram_t, ram_w = _slot(("RAM", "已用"), "128.4G", 28, 62)
+        return {
+            "net": (net_t, net_w),
+            "disk": (disk_t, disk_w),
+            "chip": (chip_t, chip_w),
+            "ram": (ram_t, ram_w),
+        }
+
     def _apply_taskbar_density(self, taskbar_h: int):
-        """按任务栏可用逻辑高度适配外边距、行距与字体大小，防止 Win10 40px 及小任务栏内容被裁切。"""
+        """按任务栏可用逻辑高度与字体缩放适配外边距、行距、字号与分级定宽槽位。"""
         is_capsule = self.cfg.get("bg_style", "transparent") == "capsule"
+        font_scale = float(self.cfg.get("font_scale", DEFAULT_CONFIG["font_scale"]))
+        if font_scale not in FONT_SCALES:
+            font_scale = min(FONT_SCALES, key=lambda s: abs(s - font_scale))
+
         if taskbar_h <= 34:
-            density = ("ultra", is_capsule)
+            tier = "ultra"
             outer_margins = (1, 0, 1, 0)
             container_margins = (6, 0, 6, 0)
             col_spacing = 0
-            font_sizes = (9, 9)
-            item_fixed_h = None
+            # 小图标任务栏（<=34px）严格限制最大字号防止纵向裁切
+            t_px = max(8, min(10, int(round(9 * font_scale))))
+            v_px = max(8, min(10, int(round(9 * font_scale))))
             sep_compact = True
         elif taskbar_h <= 42:
-            density = ("compact", is_capsule)
+            tier = "compact"
             outer_margins = (1, 0 if is_capsule else 1, 1, 0 if is_capsule else 1)
             container_margins = (8, 1, 8, 1)
             col_spacing = 0
-            font_sizes = (11, 12)
-            item_fixed_h = None
+            t_px = max(9, min(12, int(round(11 * font_scale))))
+            v_px = max(10, min(12, int(round(12 * font_scale))))
             sep_compact = True
         else:
-            density = ("normal", is_capsule)
+            tier = "normal"
             outer_margins = (1, 2, 1, 2)
             container_margins = (8, 2, 8, 2)
             col_spacing = 1
-            font_sizes = (12, 12)
-            item_fixed_h = None
+            t_px = max(10, min(14, int(round(12 * font_scale))))
+            v_px = max(10, min(14, int(round(12 * font_scale))))
             sep_compact = False
 
+        density = (tier, is_capsule, t_px, v_px)
         if density == self._density_state:
             return
         self._density_state = density
@@ -459,12 +545,27 @@ class TaskbarMonitorWidget(QWidget):
         for col_layout in self._col_layouts:
             col_layout.setSpacing(col_spacing)
         for item in self.all_metric_items:
-            item.set_font_sizes(*font_sizes)
-            if item_fixed_h is not None:
-                item.setFixedHeight(item_fixed_h)
-            else:
-                item.setMinimumHeight(0)
-                item.setMaximumHeight(16777215)
+            item.set_font_sizes(t_px, v_px)
+            item.setMinimumHeight(0)
+            item.setMaximumHeight(16777215)
+
+        slots = self._compute_column_widths(t_px, v_px)
+        self.net_col_widget.setFixedWidth(slots["net"][1])
+        self.item_upload.lbl_title.setFixedWidth(slots["net"][0])
+        self.item_download.lbl_title.setFixedWidth(slots["net"][0])
+
+        self.disk_col_widget.setFixedWidth(slots["disk"][1])
+        self.item_disk_read.lbl_title.setFixedWidth(slots["disk"][0])
+        self.item_disk_write.lbl_title.setFixedWidth(slots["disk"][0])
+
+        self.chip_col_widget.setFixedWidth(slots["chip"][1])
+        self.item_cpu.lbl_title.setFixedWidth(slots["chip"][0])
+        self.item_gpu.lbl_title.setFixedWidth(slots["chip"][0])
+
+        self.ram_col_widget.setFixedWidth(slots["ram"][1])
+        self.item_ram.lbl_title.setFixedWidth(slots["ram"][0])
+        self.item_ram_val.lbl_title.setFixedWidth(slots["ram"][0])
+
         for sep in (self.sep1, self.sep2, self.sep3):
             sep.set_color(sep._last_rgba, compact=sep_compact)
 
@@ -698,6 +799,7 @@ class TaskbarMonitorWidget(QWidget):
             return
 
         pal = PALETTES[self._active_palette_key]
+        warn_temp = float(self.cfg.get("temp_warn_threshold", DEFAULT_CONFIG["temp_warn_threshold"]))
 
         if self.cfg.get("show_net", True):
             self.item_upload.set_value(format_bytes_speed(m.upload_speed))
@@ -709,12 +811,12 @@ class TaskbarMonitorWidget(QWidget):
 
         if self.cfg.get("show_cpu", True):
             cpu_temp_str = f"{int(round(m.cpu_temp))}℃" if m.cpu_temp > 0 else ""
-            cpu_color = pal["cpu_hot"] if m.cpu_temp >= 75 else pal["cpu"]
+            cpu_color = pal["cpu_hot"] if m.cpu_temp >= warn_temp else pal["cpu"]
             self.item_cpu.set_value(f"{int(round(m.cpu_usage))}% {cpu_temp_str}".strip(), cpu_color)
 
         if self.cfg.get("show_gpu", True):
             gpu_temp_str = f"{int(round(m.gpu_temp))}℃" if m.gpu_temp > 0 else ""
-            gpu_color = pal["gpu_hot"] if m.gpu_temp >= 75 else pal["gpu"]
+            gpu_color = pal["gpu_hot"] if m.gpu_temp >= warn_temp else pal["gpu"]
             self.item_gpu.set_value(f"{int(round(m.gpu_usage))}% {gpu_temp_str}".strip(), gpu_color)
 
         if self.cfg.get("show_ram", True):
@@ -833,13 +935,14 @@ class TaskbarMonitorWidget(QWidget):
         event.accept()
 
     def show_context_menu(self, pos):
-        """右键快捷设置菜单"""
+        """右键快捷设置菜单（跟随当前任务栏深/浅色主题）。"""
+        menu_qss = build_menu_stylesheet(self._active_palette_key)
         menu = QMenu(self)
-        menu.setStyleSheet(MENU_STYLESHEET)
+        menu.setStyleSheet(menu_qss)
 
         # 1. 显示项目快速勾选子菜单
         menu_items = menu.addMenu("显示项目")
-        menu_items.setStyleSheet(MENU_STYLESHEET)
+        menu_items.setStyleSheet(menu_qss)
 
         active_count = sum(1 for k in DISPLAY_KEYS if self.cfg.get(k, True))
         for key, name in [
@@ -860,7 +963,7 @@ class TaskbarMonitorWidget(QWidget):
 
         # 2. 背景样式快速切换子菜单
         menu_bg = menu.addMenu("背景样式")
-        menu_bg.setStyleSheet(MENU_STYLESHEET)
+        menu_bg.setStyleSheet(menu_qss)
 
         act_trans = QAction("完全透明 (文字悬浮任务栏)", menu_bg, checkable=True)
         act_trans.setChecked(self.cfg.get("bg_style", "transparent") == "transparent")
@@ -906,6 +1009,19 @@ class TaskbarMonitorWidget(QWidget):
         action_realign.setChecked(self.dock_position == "right")
         action_realign.triggered.connect(self.reset_align_to_taskbar)
         menu.addAction(action_realign)
+
+        if not self._is_admin and self._relaunch_admin_callback is not None:
+            action_admin = QAction("以管理员身份重启 (读取 CPU 温度)", menu)
+            action_admin.triggered.connect(self._relaunch_admin_callback)
+            menu.addAction(action_admin)
+
+        action_open_log = QAction("查看运行日志", menu)
+        action_open_log.triggered.connect(lambda: open_file_in_shell(get_log_file_path()))
+        menu.addAction(action_open_log)
+
+        action_check_update = QAction(f"检查更新 ({RELEASE_TAG})", menu)
+        action_check_update.triggered.connect(lambda: trigger_update_check(parent=None))
+        menu.addAction(action_check_update)
 
         menu.addSeparator()
 
@@ -971,7 +1087,11 @@ class TaskbarMonitorWidget(QWidget):
             self._settings_dlg.activateWindow()
             return
 
-        dlg = SettingsDialog(parent=None, current_cfg=self.cfg)
+        dlg = SettingsDialog(
+            parent=None,
+            current_cfg=self.cfg,
+            relaunch_admin_callback=self._relaunch_admin_callback,
+        )
         dlg.setWindowFlags(dlg.windowFlags() | Qt.WindowStaysOnTopHint)
         dlg.settings_changed.connect(self.on_settings_updated)
         self._settings_dlg = dlg

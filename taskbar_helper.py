@@ -682,6 +682,32 @@ def open_file_in_shell(path: str) -> bool:
         return False
 
 
+def relaunch_as_admin() -> bool:
+    """
+    通过 UAC ('runas') 请求以管理员身份重新启动当前程序。
+    注意：调用前必须先释放单实例互斥锁，避免新进程因检测到旧锁而秒退。
+    """
+    if not IS_WINDOWS or shell32 is None:
+        return False
+    try:
+        if getattr(sys, "frozen", False):
+            exe = os.path.abspath(sys.executable)
+            params = None
+            workdir = os.path.dirname(exe)
+        else:
+            py_exe = os.path.abspath(sys.executable)
+            pyw_exe = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+            exe = pyw_exe if os.path.exists(pyw_exe) else py_exe
+            main_script = os.path.abspath(os.path.join(os.path.dirname(__file__), "main.py"))
+            params = f'"{main_script}"'
+            workdir = os.path.dirname(main_script)
+        ret = shell32.ShellExecuteW(None, "runas", exe, params, workdir, 1)
+        return int(ret or 0) > 32
+    except Exception as e:
+        log.warning("以管理员身份重启失败: %s", e)
+        return False
+
+
 def is_screenshot_active() -> bool:
     """
     降级截屏状态侦测（用于不支持 WDA_EXCLUDEFROMCAPTURE 的旧版 Windows）。

@@ -21,6 +21,21 @@ except ImportError:
     PyLibreHardwareMonitorLib = None
 
 
+# 经 xref 核查与本项目无关的重型间接依赖（保留 PyLibreHardwareMonitor 所需 rich.console）
+EXCLUDED_MODULES = (
+    "numpy",
+    "PIL",
+    "Pillow",
+    "pygments",
+    "tkinter",
+    "matplotlib",
+    "scipy",
+    "pandas",
+    "unittest",
+    "pydoc",
+)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build TaskbarMonitor executable with PyInstaller")
     parser.add_argument(
@@ -62,6 +77,9 @@ def main():
         "--hidden-import=pythoncom",
         "--hidden-import=win32com.client",
     ]
+
+    for mod in EXCLUDED_MODULES:
+        cmd.append(f"--exclude-module={mod}")
 
     if PyLibreHardwareMonitorLib is not None:
         libre_pkg_dir = os.path.dirname(PyLibreHardwareMonitorLib.__file__)

@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QRadioButton,
     QSpinBox,
@@ -24,40 +25,39 @@ from PyQt5.QtCore import Qt, pyqtSignal
 
 from autostart import is_autostart_enabled, set_autostart
 from config import (
+    DEFAULT_CONFIG,
     DEFAULT_OFFSET_X_BY_DOCK,
+    FONT_SCALES,
     OFFSET_X_MAX,
     OFFSET_X_MIN,
+    TEMP_WARN_MAX,
+    TEMP_WARN_MIN,
     load_config,
     sanitize_config,
     save_config,
 )
+from logger import get_log_file_path
+from monitor import is_user_admin
+from taskbar_helper import is_taskbar_light_theme, open_file_in_shell
+from updater import trigger_update_check
+from version import APP_VERSION, RELEASE_TAG
 
 
-class SettingsDialog(QDialog):
-    """可视化详细设置窗口"""
-
-    settings_changed = pyqtSignal(dict)
-
-    def __init__(self, parent=None, current_cfg=None):
-        super().__init__(parent)
-        self.setWindowTitle("TaskbarMonitor 偏好设置")
-        self.setMinimumSize(460, 650)
-        self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
-
-        self.cfg = sanitize_config(current_cfg) if current_cfg is not None else load_config()
-
-        self.setStyleSheet("""
+def build_settings_stylesheet(palette_key: str = "dark") -> str:
+    """按深/浅色任务栏主题生成偏好设置弹窗样式表。"""
+    if palette_key == "light":
+        return """
             QDialog {
-                background-color: #202024;
-                color: #ffffff;
+                background-color: #f1f5f9;
+                color: #0f172a;
                 font-family: 'Segoe UI', 'Microsoft YaHei UI';
             }
             QGroupBox {
-                border: 1px solid #3a3a40;
+                border: 1px solid #cbd5e1;
                 border-radius: 6px;
                 margin-top: 12px;
                 padding-top: 14px;
-                color: #00d2d3;
+                color: #0284c7;
                 font-weight: bold;
                 font-size: 12px;
             }
@@ -67,42 +67,147 @@ class SettingsDialog(QDialog):
                 padding: 0 4px;
             }
             QCheckBox, QRadioButton, QLabel {
-                color: #e2e8f0;
+                color: #1e293b;
                 font-size: 12px;
             }
+            QLabel#StatusBanner {
+                background-color: #e2e8f0;
+                border: 1px solid #cbd5e1;
+                border-radius: 6px;
+                padding: 6px 10px;
+                color: #334155;
+            }
             QComboBox, QSpinBox {
-                background-color: #2d2d34;
-                border: 1px solid #4a4a54;
+                background-color: #ffffff;
+                border: 1px solid #94a3b8;
                 border-radius: 4px;
                 padding: 4px 8px;
-                color: #ffffff;
+                color: #0f172a;
             }
             QPushButton {
-                background-color: #0984e3;
+                background-color: #0284c7;
                 color: #ffffff;
                 border: none;
                 border-radius: 4px;
-                padding: 6px 16px;
+                padding: 6px 14px;
                 font-weight: bold;
                 font-size: 12px;
             }
             QPushButton:hover {
-                background-color: #74b9ff;
+                background-color: #0369a1;
             }
-            QPushButton#BtnCancel {
-                background-color: #4a4a54;
+            QPushButton#BtnSecondary {
+                background-color: #cbd5e1;
+                color: #0f172a;
             }
-            QPushButton#BtnCancel:hover {
-                background-color: #636e72;
+            QPushButton#BtnSecondary:hover {
+                background-color: #94a3b8;
             }
-        """)
+        """
+    return """
+        QDialog {
+            background-color: #202024;
+            color: #ffffff;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+        }
+        QGroupBox {
+            border: 1px solid #3a3a40;
+            border-radius: 6px;
+            margin-top: 12px;
+            padding-top: 14px;
+            color: #00d2d3;
+            font-weight: bold;
+            font-size: 12px;
+        }
+        QGroupBox::title {
+            subcontrol-origin: margin;
+            left: 10px;
+            padding: 0 4px;
+        }
+        QCheckBox, QRadioButton, QLabel {
+            color: #e2e8f0;
+            font-size: 12px;
+        }
+        QLabel#StatusBanner {
+            background-color: #2b2b32;
+            border: 1px solid #3e3e46;
+            border-radius: 6px;
+            padding: 6px 10px;
+            color: #cbd5e1;
+        }
+        QComboBox, QSpinBox {
+            background-color: #2d2d34;
+            border: 1px solid #4a4a54;
+            border-radius: 4px;
+            padding: 4px 8px;
+            color: #ffffff;
+        }
+        QPushButton {
+            background-color: #0984e3;
+            color: #ffffff;
+            border: none;
+            border-radius: 4px;
+            padding: 6px 14px;
+            font-weight: bold;
+            font-size: 12px;
+        }
+        QPushButton:hover {
+            background-color: #74b9ff;
+        }
+        QPushButton#BtnSecondary {
+            background-color: #4a4a54;
+            color: #ffffff;
+        }
+        QPushButton#BtnSecondary:hover {
+            background-color: #636e72;
+        }
+    """
 
+
+class SettingsDialog(QDialog):
+    """可视化详细设置窗口"""
+
+    settings_changed = pyqtSignal(dict)
+
+    def __init__(self, parent=None, current_cfg=None, relaunch_admin_callback=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"TaskbarMonitor 偏好设置 ({RELEASE_TAG})")
+        self.setMinimumSize(500, 740)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+
+        self.cfg = sanitize_config(current_cfg) if current_cfg is not None else load_config()
+        self._relaunch_admin_callback = relaunch_admin_callback
+        self._is_admin = is_user_admin()
+
+        self._apply_dialog_theme(self.cfg.get("theme_mode", "auto"))
         self._init_ui()
+
+    def _resolve_palette_key(self, theme_mode: str) -> str:
+        if theme_mode in ("dark", "light"):
+            return theme_mode
+        return "light" if is_taskbar_light_theme() else "dark"
+
+    def _apply_dialog_theme(self, theme_mode: str):
+        self._active_palette_key = self._resolve_palette_key(theme_mode)
+        self.setStyleSheet(build_settings_stylesheet(self._active_palette_key))
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(16, 14, 16, 14)
         main_layout.setSpacing(10)
+
+        # 0. 版本与运行权限状态条
+        status_layout = QHBoxLayout()
+        perm_text = "管理员模式 (支持完整硬件温度)" if self._is_admin else "标准用户 (CPU 温度可能无法读取)"
+        self.lbl_status = QLabel(f"版本: v{APP_VERSION}  |  当前权限: {perm_text}", self)
+        self.lbl_status.setObjectName("StatusBanner")
+        status_layout.addWidget(self.lbl_status, 1)
+
+        if not self._is_admin and self._relaunch_admin_callback is not None:
+            self.btn_admin_restart = QPushButton("管理员重启", self)
+            self.btn_admin_restart.clicked.connect(self._on_relaunch_admin_clicked)
+            status_layout.addWidget(self.btn_admin_restart)
+        main_layout.addLayout(status_layout)
 
         # 1. 监控显示项勾选
         grp_items = QGroupBox("监控项目显示开关", self)
@@ -151,7 +256,36 @@ class SettingsDialog(QDialog):
         cur_theme = self.cfg.get("theme_mode", "auto")
         theme_idx = self.cmb_theme.findData(cur_theme)
         self.cmb_theme.setCurrentIndex(theme_idx if theme_idx >= 0 else 0)
+        self.cmb_theme.currentIndexChanged.connect(
+            lambda: self._apply_dialog_theme(self.cmb_theme.currentData())
+        )
         h_theme.addWidget(self.cmb_theme)
+
+        # 字体缩放比例
+        h_scale = QHBoxLayout()
+        h_scale.addWidget(QLabel("字体缩放比例:", self))
+        self.cmb_font_scale = QComboBox(self)
+        scale_labels = {
+            0.9: "90% (紧凑)",
+            1.0: "100% (标准推荐)",
+            1.1: "110% (偏大清晰)",
+            1.2: "120% (大号易读)",
+        }
+        for s in FONT_SCALES:
+            self.cmb_font_scale.addItem(scale_labels[s], s)
+        cur_scale = float(self.cfg.get("font_scale", DEFAULT_CONFIG["font_scale"]))
+        scale_idx = self.cmb_font_scale.findData(cur_scale)
+        self.cmb_font_scale.setCurrentIndex(scale_idx if scale_idx >= 0 else 1)
+        h_scale.addWidget(self.cmb_font_scale)
+
+        # 高温告警阈值
+        h_warn = QHBoxLayout()
+        h_warn.addWidget(QLabel("CPU/GPU 高温变红阈值:", self))
+        self.spn_temp_warn = QSpinBox(self)
+        self.spn_temp_warn.setRange(TEMP_WARN_MIN, TEMP_WARN_MAX)
+        self.spn_temp_warn.setSuffix(" ℃")
+        self.spn_temp_warn.setValue(int(self.cfg.get("temp_warn_threshold", DEFAULT_CONFIG["temp_warn_threshold"])))
+        h_warn.addWidget(self.spn_temp_warn)
 
         self.chk_shadow = QCheckBox("启用文字微投影 (透明模式下防壁纸反光，提升清晰度)", self)
         self.chk_shadow.setChecked(self.cfg.get("enable_shadow", True))
@@ -159,6 +293,8 @@ class SettingsDialog(QDialog):
         layout_visual.addWidget(self.rad_transparent)
         layout_visual.addWidget(self.rad_capsule)
         layout_visual.addLayout(h_theme)
+        layout_visual.addLayout(h_scale)
+        layout_visual.addLayout(h_warn)
         layout_visual.addWidget(self.chk_shadow)
         main_layout.addWidget(grp_visual)
 
@@ -237,8 +373,24 @@ class SettingsDialog(QDialog):
 
         main_layout.addWidget(grp_perf)
 
-        # 底部按钮
+        # 底部操作区（左侧实用入口，右侧应用/确定/取消）
         btn_layout = QHBoxLayout()
+
+        self.btn_reset_default = QPushButton("恢复默认", self)
+        self.btn_reset_default.setObjectName("BtnSecondary")
+        self.btn_reset_default.clicked.connect(self._reset_to_defaults)
+
+        self.btn_view_log = QPushButton("日志", self)
+        self.btn_view_log.setObjectName("BtnSecondary")
+        self.btn_view_log.clicked.connect(lambda: open_file_in_shell(get_log_file_path()))
+
+        self.btn_check_update = QPushButton("检查更新", self)
+        self.btn_check_update.setObjectName("BtnSecondary")
+        self.btn_check_update.clicked.connect(lambda: trigger_update_check(parent=self))
+
+        btn_layout.addWidget(self.btn_reset_default)
+        btn_layout.addWidget(self.btn_view_log)
+        btn_layout.addWidget(self.btn_check_update)
         btn_layout.addStretch()
 
         btn_apply = QPushButton("应用", self)
@@ -248,13 +400,73 @@ class SettingsDialog(QDialog):
         btn_ok.clicked.connect(self._save_and_close)
 
         btn_cancel = QPushButton("取消", self)
-        btn_cancel.setObjectName("BtnCancel")
+        btn_cancel.setObjectName("BtnSecondary")
         btn_cancel.clicked.connect(self.reject)
 
         btn_layout.addWidget(btn_apply)
         btn_layout.addWidget(btn_ok)
         btn_layout.addWidget(btn_cancel)
         main_layout.addLayout(btn_layout)
+
+    def _on_relaunch_admin_clicked(self):
+        if self._relaunch_admin_callback is not None:
+            self._relaunch_admin_callback()
+
+    def _reset_to_defaults(self):
+        """将界面控件重置为默认配置（需二次确认并立即应用保存）。"""
+        reply = QMessageBox.question(
+            self,
+            "恢复默认设置",
+            "确定要将全部显示项、外观与位置设置恢复为默认值吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self.apply_config_to_widgets(DEFAULT_CONFIG)
+        self._apply_settings()
+
+    def apply_config_to_widgets(self, cfg_dict: dict):
+        """将配置字典回填至所有界面控件（不触发保存）。"""
+        cfg = sanitize_config(cfg_dict)
+        self.chk_net.setChecked(cfg["show_net"])
+        self.chk_disk.setChecked(cfg["show_disk"])
+        self.chk_cpu.setChecked(cfg["show_cpu"])
+        self.chk_gpu.setChecked(cfg["show_gpu"])
+        self.chk_ram.setChecked(cfg["show_ram"])
+
+        if cfg["bg_style"] == "capsule":
+            self.rad_capsule.setChecked(True)
+        else:
+            self.rad_transparent.setChecked(True)
+
+        theme_idx = self.cmb_theme.findData(cfg["theme_mode"])
+        if theme_idx >= 0:
+            self.cmb_theme.setCurrentIndex(theme_idx)
+        scale_idx = self.cmb_font_scale.findData(cfg["font_scale"])
+        if scale_idx >= 0:
+            self.cmb_font_scale.setCurrentIndex(scale_idx)
+        self.spn_temp_warn.setValue(int(cfg["temp_warn_threshold"]))
+        self.chk_shadow.setChecked(cfg["enable_shadow"])
+
+        freq_idx = self.cmb_freq.findData(float(cfg["refresh_interval"]))
+        if freq_idx >= 0:
+            self.cmb_freq.setCurrentIndex(freq_idx)
+        gpu_idx = self.cmb_gpu.findData(cfg["preferred_gpu"])
+        if gpu_idx >= 0:
+            self.cmb_gpu.setCurrentIndex(gpu_idx)
+
+        self.cmb_dock.blockSignals(True)
+        dock_idx = self.cmb_dock.findData(cfg["dock_position"])
+        if dock_idx >= 0:
+            self.cmb_dock.setCurrentIndex(dock_idx)
+        self.cmb_dock.blockSignals(False)
+        self.spn_offset.setValue(int(cfg["offset_x"]))
+
+        self.chk_filter_nic.setChecked(cfg["filter_virtual_nics"])
+        self.chk_freeze.setChecked(cfg["freeze_on_screenshot"])
+        self.chk_fullscreen.setChecked(cfg["hide_on_fullscreen"])
+        self._apply_dialog_theme(cfg["theme_mode"])
 
     def _on_dock_changed(self):
         """切换停靠侧时重置为该侧默认偏移量，避免跨锚点残留大偏移值。"""
@@ -287,6 +499,8 @@ class SettingsDialog(QDialog):
                 "bg_style": "capsule" if self.rad_capsule.isChecked() else "transparent",
                 "theme_mode": self.cmb_theme.currentData(),
                 "enable_shadow": self.chk_shadow.isChecked(),
+                "font_scale": self.cmb_font_scale.currentData(),
+                "temp_warn_threshold": self.spn_temp_warn.value(),
                 "show_net": self.chk_net.isChecked(),
                 "show_disk": self.chk_disk.isChecked(),
                 "show_cpu": self.chk_cpu.isChecked(),
