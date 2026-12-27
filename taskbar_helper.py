@@ -271,19 +271,66 @@ def get_taskbar_logical_height(dpi_ratio: float = 1.0) -> int:
     return 48
 
 
+def get_start_button_rect(h_tray: int = 0):
+    """获取任务栏内 Start 开始按钮的物理矩形 (left, top, right, bottom)，不可见或不存在时返回 None。"""
+    if not IS_WINDOWS or user32 is None:
+        return None
+    tray = h_tray or user32.FindWindowW("Shell_TrayWnd", None)
+    if not tray:
+        return None
+    h_start = user32.FindWindowExW(tray, 0, "Start", None)
+    if not h_start or not user32.IsWindowVisible(h_start):
+        return None
+    rect_start = RECT()
+    if user32.GetWindowRect(h_start, ctypes.byref(rect_start)):
+        return (int(rect_start.left), int(rect_start.top), int(rect_start.right), int(rect_start.bottom))
+    return None
+
+
+def _is_start_at_left_edge(tray_rect, start_rect, dpi_ratio: float = 1.0) -> bool:
+    """判定开始按钮是否真实位于水平任务栏最左侧（区分 Win10/靠左任务栏 与 Win11 居中任务栏）。"""
+    if not start_rect:
+        return False
+    t_left, _, t_right, _ = tray_rect
+    taskbar_w = max(1, t_right - t_left)
+    s_left, _, s_right, _ = start_rect
+    s_w = s_right - s_left
+    edge_tolerance = round_phys(24 * dpi_ratio)
+    return 0 < s_w < taskbar_w // 3 and s_left <= t_left + edge_tolerance and s_right > t_left
+
+
+def _is_start_at_top_edge(tray_rect, start_rect, dpi_ratio: float = 1.0) -> bool:
+    """判定开始按钮是否位于竖向任务栏最顶部。"""
+    if not start_rect:
+        return False
+    _, t_top, _, t_bottom = tray_rect
+    taskbar_h = max(1, t_bottom - t_top)
+    _, s_top, _, s_bottom = start_rect
+    s_h = s_bottom - s_top
+    edge_tolerance = round_phys(24 * dpi_ratio)
+    return 0 < s_h < taskbar_h // 3 and s_top <= t_top + edge_tolerance and s_bottom > t_top
+
+
 def compute_anchor_phys_x(
     tray_rect,
     notify_rect,
     phys_widget_w: int,
     dpi_ratio: float = 1.0,
+    dock_position: str = "right",
+    start_rect=None,
 ) -> int:
-    """计算 offset_x=0 时的基准物理横坐标（不含 ReBar 防重叠推让）。"""
+    """计算 offset_x=0 时的基准物理横坐标（不含右停靠 ReBar 防重叠推让）。"""
     t_left, t_top, t_right, t_bottom = tray_rect
     taskbar_w = max(1, t_right - t_left)
     taskbar_h = max(1, t_bottom - t_top)
     gap = max(6, round_phys(10 * dpi_ratio))
+    safe_margin = max(4, round_phys(8 * dpi_ratio))
 
     if taskbar_w >= taskbar_h:
+        if dock_position == "left":
+            if _is_start_at_left_edge(tray_rect, start_rect, dpi_ratio):
+                return int(start_rect[2] + safe_margin)
+            return int(t_left + safe_margin)
         if notify_rect and notify_rect[0] > t_left:
             return int(notify_rect[0] - phys_widget_w - gap)
         fallback_tray_w = round_phys(260 * dpi_ratio)
@@ -296,28 +343,41 @@ def get_drag_phys_bounds(
     offset_min: int,
     offset_max: int,
     dpi_ratio: float = 1.0,
+    dock_position: str = "right",
 ):
     """
     计算拖动时的基准横坐标与允许的物理横坐标范围 (anchor_x, min_x, max_x)，
     用于保证跨 DPI 水平拖动不越界且释放时准确反算 offset_x。
     """
-    _, tray_rect, notify_rect, _ = get_taskbar_info()
+    h_tray, tray_rect, notify_rect, _ = get_taskbar_info()
     if not tray_rect:
         if IS_WINDOWS and user32 is not None:
             screen_w = user32.GetSystemMetrics(0)
         else:
             screen_w = 1920
-        anchor_x = screen_w - phys_widget_w - round_phys(320 * dpi_ratio)
+        safe_margin = max(4, round_phys(8 * dpi_ratio))
+        if dock_position == "left":
+            anchor_x = safe_margin
+        else:
+            anchor_x = screen_w - phys_widget_w - round_phys(320 * dpi_ratio)
         min_x = max(0, anchor_x + round_phys(offset_min * dpi_ratio))
         max_x = min(max(0, screen_w - phys_widget_w), anchor_x + round_phys(offset_max * dpi_ratio))
         if min_x > max_x:
             min_x, max_x = 0, max(0, screen_w - phys_widget_w)
         return int(anchor_x), int(min_x), int(max_x)
 
+    start_rect = get_start_button_rect(h_tray) if dock_position == "left" else None
     t_left, t_top, t_right, t_bottom = tray_rect
     taskbar_w = max(1, t_right - t_left)
     taskbar_h = max(1, t_bottom - t_top)
-    anchor_x = compute_anchor_phys_x(tray_rect, notify_rect, phys_widget_w, dpi_ratio)
+    anchor_x = compute_anchor_phys_x(
+        tray_rect,
+        notify_rect,
+        phys_widget_w,
+        dpi_ratio,
+        dock_position=dock_position,
+        start_rect=start_rect,
+    )
     raw_min = anchor_x + round_phys(offset_min * dpi_ratio)
     raw_max = anchor_x + round_phys(offset_max * dpi_ratio)
 
@@ -342,6 +402,8 @@ def compute_aligned_phys_rect(
     phys_widget_h: int,
     phys_offset_x: int = 0,
     dpi_ratio: float = 1.0,
+    dock_position: str = "right",
+    start_rect=None,
 ):
     """
     纯物理像素几何计算函数（便于跨 DPI 单元测试）：
@@ -355,11 +417,18 @@ def compute_aligned_phys_rect(
 
     # 水平任务栏（底部或顶部）
     if taskbar_w >= taskbar_h:
-        anchor_x = compute_anchor_phys_x(tray_rect, notify_rect, phys_widget_w, dpi_ratio)
+        anchor_x = compute_anchor_phys_x(
+            tray_rect,
+            notify_rect,
+            phys_widget_w,
+            dpi_ratio,
+            dock_position=dock_position,
+            start_rect=start_rect,
+        )
         target_x = anchor_x + phys_offset_x
 
-        # 防左侧程序图标区域重叠（仅当 ReBar 有效且右侧不会挤出托盘区时生效）
-        if rebar_rect is not None:
+        # 防左侧程序图标区域重叠（仅右停靠模式且 ReBar 有效、右侧不会挤出托盘区时生效）
+        if dock_position != "left" and rebar_rect is not None:
             r_right = rebar_rect[2]
             max_allowed_x = (notify_rect[0] - phys_widget_w - safe_margin) if notify_rect else (t_right - phys_widget_w)
             auto_clamp_threshold = round_phys(-40 * dpi_ratio)
@@ -376,9 +445,22 @@ def compute_aligned_phys_rect(
         target_y = t_top + max(0, (taskbar_h - clamped_h) // 2)
         return int(target_x), int(target_y), int(phys_widget_w), int(clamped_h)
     else:
-        # 竖向任务栏（Win10 左侧/右侧任务栏兜底：贴近通知区上方）
-        target_x = compute_anchor_phys_x(tray_rect, notify_rect, phys_widget_w, dpi_ratio) + phys_offset_x
-        if notify_rect:
+        # 竖向任务栏（Win10 左侧/右侧任务栏兜底）
+        target_x = compute_anchor_phys_x(
+            tray_rect,
+            notify_rect,
+            phys_widget_w,
+            dpi_ratio,
+            dock_position=dock_position,
+            start_rect=start_rect,
+        ) + phys_offset_x
+        if dock_position == "left":
+            if _is_start_at_top_edge(tray_rect, start_rect, dpi_ratio):
+                target_y = min(t_bottom - phys_widget_h - safe_margin, start_rect[3] + safe_margin)
+            else:
+                target_y = t_top + safe_margin
+            target_y = max(t_top + safe_margin, target_y)
+        elif notify_rect:
             target_y = max(t_top + safe_margin, notify_rect[1] - phys_widget_h - gap)
         else:
             target_y = max(t_top + safe_margin, t_bottom - phys_widget_h - round_phys(160 * dpi_ratio))
@@ -391,12 +473,13 @@ def calculate_window_rect(
     phys_widget_h: int,
     phys_offset_x: int = -4,
     dpi_ratio: float = 1.0,
+    dock_position: str = "right",
 ):
     """
     计算监控条在屏幕上的物理像素目标矩形 (phys_x, phys_y, phys_w, phys_h)。
     所有输入输出均严格使用物理像素，彻底避免高 DPI 单位混用。
     """
-    _, tray_rect, notify_rect, rebar_rect = get_taskbar_info()
+    h_tray, tray_rect, notify_rect, rebar_rect = get_taskbar_info()
     if not tray_rect:
         if IS_WINDOWS and user32 is not None:
             screen_w = user32.GetSystemMetrics(0)
@@ -404,13 +487,19 @@ def calculate_window_rect(
         else:
             screen_w, screen_h = 1920, 1080
         fallback_h = round_phys(48 * dpi_ratio)
+        safe_margin = max(4, round_phys(8 * dpi_ratio))
+        if dock_position == "left":
+            target_x = max(0, min(screen_w - phys_widget_w, safe_margin + phys_offset_x))
+        else:
+            target_x = screen_w - phys_widget_w - round_phys(320 * dpi_ratio) + phys_offset_x
         return (
-            screen_w - phys_widget_w - round_phys(320 * dpi_ratio) + phys_offset_x,
+            int(target_x),
             screen_h - fallback_h + max(0, (fallback_h - phys_widget_h) // 2),
             phys_widget_w,
             phys_widget_h,
         )
 
+    start_rect = get_start_button_rect(h_tray) if dock_position == "left" else None
     return compute_aligned_phys_rect(
         tray_rect=tray_rect,
         notify_rect=notify_rect,
@@ -419,6 +508,8 @@ def calculate_window_rect(
         phys_widget_h=phys_widget_h,
         phys_offset_x=phys_offset_x,
         dpi_ratio=dpi_ratio,
+        dock_position=dock_position,
+        start_rect=start_rect,
     )
 
 

@@ -128,18 +128,29 @@ def main():
     action_autostart.triggered.connect(lambda chk: set_autostart(chk))
     tray_menu.addAction(action_autostart)
 
-    # 每次弹出托盘菜单前实时同步自启勾选状态，确保与设置窗口一致
-    tray_menu.aboutToShow.connect(lambda: action_autostart.setChecked(is_autostart_enabled()))
-
     tray_menu.addSeparator()
 
     action_taskmgr = QAction("打开任务管理器", tray_menu)
     action_taskmgr.triggered.connect(open_task_manager)
     tray_menu.addAction(action_taskmgr)
 
-    action_realign = QAction("重新对齐到任务栏托盘", tray_menu)
+    action_dock_left = QAction("移动到任务栏最左边", tray_menu, checkable=True)
+    action_dock_left.setChecked(monitor_window.dock_position == "left")
+    action_dock_left.triggered.connect(monitor_window.dock_to_taskbar_left)
+    tray_menu.addAction(action_dock_left)
+
+    action_realign = QAction("重新对齐到任务栏托盘", tray_menu, checkable=True)
+    action_realign.setChecked(monitor_window.dock_position == "right")
     action_realign.triggered.connect(monitor_window.reset_align_to_taskbar)
     tray_menu.addAction(action_realign)
+
+    # 每次弹出托盘菜单前实时同步自启及停靠位置勾选状态，确保与右键菜单和设置窗口一致
+    def _sync_tray_menu_state():
+        action_autostart.setChecked(is_autostart_enabled())
+        action_dock_left.setChecked(monitor_window.dock_position == "left")
+        action_realign.setChecked(monitor_window.dock_position == "right")
+
+    tray_menu.aboutToShow.connect(_sync_tray_menu_state)
 
     action_open_log = QAction("查看运行日志", tray_menu)
     action_open_log.triggered.connect(lambda: open_file_in_shell(get_log_file_path()))

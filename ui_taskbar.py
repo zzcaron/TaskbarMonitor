@@ -28,6 +28,7 @@ from PyQt5.QtGui import QColor, QFont, QPainter
 from autostart import is_autostart_enabled, set_autostart
 from config import (
     DEFAULT_CONFIG,
+    DEFAULT_OFFSET_X_BY_DOCK,
     DISPLAY_KEYS,
     OFFSET_X_MAX,
     OFFSET_X_MIN,
@@ -237,6 +238,7 @@ class TaskbarMonitorWidget(QWidget):
         super().__init__(parent)
 
         self.cfg = sanitize_config(initial_cfg) if initial_cfg is not None else load_config()
+        self.dock_position = self.cfg.get("dock_position", DEFAULT_CONFIG["dock_position"])
         self.offset_x = self.cfg.get("offset_x", DEFAULT_CONFIG["offset_x"])
         self.drag_start_pos = None
         self._drag_press_global = None
@@ -672,7 +674,13 @@ class TaskbarMonitorWidget(QWidget):
             phys_h = round_phys(self.height() * dpi_ratio)
             phys_offset_x = round_phys(self.offset_x * dpi_ratio)
 
-            target_rect = calculate_window_rect(phys_w, phys_h, phys_offset_x, dpi_ratio)
+            target_rect = calculate_window_rect(
+                phys_w,
+                phys_h,
+                phys_offset_x,
+                dpi_ratio,
+                dock_position=self.dock_position,
+            )
             cur_rect = get_window_phys_rect(hwnd)
             cur_xywh = (cur_rect[0], cur_rect[1], cur_rect[2] - cur_rect[0], cur_rect[3] - cur_rect[1]) if cur_rect else None
             if just_shown or target_rect != self._last_phys_rect or (cur_xywh is not None and cur_xywh != target_rect):
@@ -766,7 +774,13 @@ class TaskbarMonitorWidget(QWidget):
                 start_x, start_y, start_r, start_b = self._drag_start_rect_phys
                 phys_w = start_r - start_x
                 phys_h = start_b - start_y
-                _, min_x, max_x = get_drag_phys_bounds(phys_w, OFFSET_X_MIN, OFFSET_X_MAX, dpi_ratio)
+                _, min_x, max_x = get_drag_phys_bounds(
+                    phys_w,
+                    OFFSET_X_MIN,
+                    OFFSET_X_MAX,
+                    dpi_ratio,
+                    dock_position=self.dock_position,
+                )
                 target_phys_x = max(min_x, min(max_x, start_x + dx_phys))
                 # 严格沿用按下瞬间的物理 Y 与物理尺寸，彻底消除跨 DPI 下 self.y() 引起的纵向漂移
                 move_window_phys(hwnd, target_phys_x, start_y, phys_w, phys_h)
@@ -782,7 +796,13 @@ class TaskbarMonitorWidget(QWidget):
                 win_rect = get_window_phys_rect(int(self.winId()))
                 phys_w = (win_rect[2] - win_rect[0]) if win_rect else round_phys(self.width() * dpi_ratio)
                 # 统一在物理像素下反算逻辑偏移量 offset_x，彻底消除高 DPI 拖动漂移
-                anchor_phys_x, _, _ = get_drag_phys_bounds(phys_w, OFFSET_X_MIN, OFFSET_X_MAX, dpi_ratio)
+                anchor_phys_x, _, _ = get_drag_phys_bounds(
+                    phys_w,
+                    OFFSET_X_MIN,
+                    OFFSET_X_MAX,
+                    dpi_ratio,
+                    dock_position=self.dock_position,
+                )
                 cur_phys_x = win_rect[0] if win_rect else round_phys(self.x() * dpi_ratio)
                 new_offset_x = round_phys((cur_phys_x - anchor_phys_x) / dpi_ratio)
                 new_offset_x = max(OFFSET_X_MIN, min(OFFSET_X_MAX, new_offset_x))
@@ -877,7 +897,13 @@ class TaskbarMonitorWidget(QWidget):
         action_taskmgr.triggered.connect(open_task_manager)
         menu.addAction(action_taskmgr)
 
-        action_realign = QAction("重新对齐到任务栏托盘", menu)
+        action_dock_left = QAction("移动到任务栏最左边", menu, checkable=True)
+        action_dock_left.setChecked(self.dock_position == "left")
+        action_dock_left.triggered.connect(self.dock_to_taskbar_left)
+        menu.addAction(action_dock_left)
+
+        action_realign = QAction("重新对齐到任务栏托盘", menu, checkable=True)
+        action_realign.setChecked(self.dock_position == "right")
         action_realign.triggered.connect(self.reset_align_to_taskbar)
         menu.addAction(action_realign)
 
@@ -889,15 +915,26 @@ class TaskbarMonitorWidget(QWidget):
 
         menu.exec_(pos)
 
-    def reset_align_to_taskbar(self):
-        """重置拖动偏移量为默认值并立即吸附归位。"""
-        default_offset = DEFAULT_CONFIG["offset_x"]
+    def set_dock_position(self, dock_position: str):
+        """切换任务栏停靠侧（'left' 最左边 / 'right' 托盘左侧），并重置该侧默认偏移量。"""
+        target = dock_position if dock_position in DEFAULT_OFFSET_X_BY_DOCK else DEFAULT_CONFIG["dock_position"]
+        default_offset = DEFAULT_OFFSET_X_BY_DOCK[target]
+        self.dock_position = target
         self.offset_x = default_offset
+        self.cfg["dock_position"] = target
         self.cfg["offset_x"] = default_offset
         save_config(self.cfg)
         self._last_phys_rect = None
         self.align_to_taskbar()
         self.config_changed.emit(self.cfg.copy())
+
+    def dock_to_taskbar_left(self):
+        """一键将窗口移动到任务栏最左边并归位默认偏移。"""
+        self.set_dock_position("left")
+
+    def reset_align_to_taskbar(self):
+        """切回任务栏托盘左侧并重置拖动偏移量为默认值。"""
+        self.set_dock_position("right")
 
     def _toggle_display_item(self, key: str, checked: bool):
         if not checked:
@@ -952,7 +989,9 @@ class TaskbarMonitorWidget(QWidget):
     def on_settings_updated(self, new_cfg: dict):
         """接收设置弹窗的实时更新并同步广播给后台采样线程。"""
         self.cfg = sanitize_config(new_cfg)
+        self.dock_position = self.cfg.get("dock_position", DEFAULT_CONFIG["dock_position"])
         self.offset_x = self.cfg.get("offset_x", DEFAULT_CONFIG["offset_x"])
+        self._last_phys_rect = None
         self.apply_theme()
         self.update_layout_visibility()
         self.config_changed.emit(self.cfg.copy())

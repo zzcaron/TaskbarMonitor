@@ -23,7 +23,14 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, pyqtSignal
 
 from autostart import is_autostart_enabled, set_autostart
-from config import OFFSET_X_MAX, OFFSET_X_MIN, load_config, save_config, sanitize_config
+from config import (
+    DEFAULT_OFFSET_X_BY_DOCK,
+    OFFSET_X_MAX,
+    OFFSET_X_MIN,
+    load_config,
+    sanitize_config,
+    save_config,
+)
 
 
 class SettingsDialog(QDialog):
@@ -34,7 +41,7 @@ class SettingsDialog(QDialog):
     def __init__(self, parent=None, current_cfg=None):
         super().__init__(parent)
         self.setWindowTitle("TaskbarMonitor 偏好设置")
-        self.setMinimumSize(460, 620)
+        self.setMinimumSize(460, 650)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
 
         self.cfg = sanitize_config(current_cfg) if current_cfg is not None else load_config()
@@ -184,6 +191,21 @@ class SettingsDialog(QDialog):
         h_gpu.addWidget(self.cmb_gpu)
         layout_perf.addLayout(h_gpu)
 
+        # 停靠位置选择与一键移至最左按钮
+        h_dock = QHBoxLayout()
+        h_dock.addWidget(QLabel("任务栏停靠位置:", self))
+        self.cmb_dock = QComboBox(self)
+        self.cmb_dock.addItem("任务栏托盘左侧 (默认)", "right")
+        self.cmb_dock.addItem("任务栏最左边", "left")
+        dock_idx = self.cmb_dock.findData(self.cfg.get("dock_position", "right"))
+        self.cmb_dock.setCurrentIndex(dock_idx if dock_idx >= 0 else 0)
+        h_dock.addWidget(self.cmb_dock)
+
+        self.btn_dock_left = QPushButton("移至最左", self)
+        self.btn_dock_left.clicked.connect(self._select_dock_left)
+        h_dock.addWidget(self.btn_dock_left)
+        layout_perf.addLayout(h_dock)
+
         # 水平偏移微调（与鼠标拖动范围一致）
         h_offset = QHBoxLayout()
         h_offset.addWidget(QLabel("任务栏水平对齐偏移微调:", self))
@@ -193,6 +215,9 @@ class SettingsDialog(QDialog):
         self.spn_offset.setValue(int(self.cfg.get("offset_x", -4)))
         h_offset.addWidget(self.spn_offset)
         layout_perf.addLayout(h_offset)
+
+        # 初始化完成后再监听切换事件，避免覆盖已加载的历史 offset_x
+        self.cmb_dock.currentIndexChanged.connect(self._on_dock_changed)
 
         self.chk_filter_nic = QCheckBox("过滤虚拟/代理 TUN 网卡 (防止 VPN 或 Docker 导致网速翻倍)", self)
         self.chk_filter_nic.setChecked(self.cfg.get("filter_virtual_nics", True))
@@ -231,6 +256,18 @@ class SettingsDialog(QDialog):
         btn_layout.addWidget(btn_cancel)
         main_layout.addLayout(btn_layout)
 
+    def _on_dock_changed(self):
+        """切换停靠侧时重置为该侧默认偏移量，避免跨锚点残留大偏移值。"""
+        dock = self.cmb_dock.currentData()
+        self.spn_offset.setValue(DEFAULT_OFFSET_X_BY_DOCK.get(dock, 0))
+
+    def _select_dock_left(self):
+        """一键切换下拉框至任务栏最左边并将偏移归零。"""
+        left_idx = self.cmb_dock.findData("left")
+        if left_idx >= 0:
+            self.cmb_dock.setCurrentIndex(left_idx)
+        self.spn_offset.setValue(DEFAULT_OFFSET_X_BY_DOCK["left"])
+
     def _collect_current_config(self) -> dict:
         """收集界面上的最新配置数据。"""
         if not any(
@@ -256,6 +293,7 @@ class SettingsDialog(QDialog):
                 "show_gpu": self.chk_gpu.isChecked(),
                 "show_ram": self.chk_ram.isChecked(),
                 "refresh_interval": self.cmb_freq.currentData(),
+                "dock_position": self.cmb_dock.currentData(),
                 "offset_x": self.spn_offset.value(),
                 "freeze_on_screenshot": self.chk_freeze.isChecked(),
                 "hide_on_fullscreen": self.chk_fullscreen.isChecked(),

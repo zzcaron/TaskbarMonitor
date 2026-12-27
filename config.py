@@ -13,9 +13,13 @@ from logger import get_logger
 
 log = get_logger("config")
 
-# 水平偏移范围（与拖动和设置界面保持统一）
+# 水平偏移范围（与拖动和设置界面保持统一，支持左右双锚点微调）
 OFFSET_X_MIN = -800
-OFFSET_X_MAX = 300
+OFFSET_X_MAX = 800
+
+# 停靠位置与各侧默认水平偏移（逻辑像素）
+DOCK_POSITIONS = ("right", "left")
+DEFAULT_OFFSET_X_BY_DOCK = {"right": -4, "left": 0}
 
 # 默认配置项
 DEFAULT_CONFIG = {
@@ -28,6 +32,7 @@ DEFAULT_CONFIG = {
     "show_gpu": True,                 # 是否显示 GPU 占用与温度
     "show_ram": True,                 # 是否显示内存占用
     "refresh_interval": 1.0,          # 采样刷新频率（秒）
+    "dock_position": "right",         # 停靠位置: "right" (任务栏托盘左侧) 或 "left" (任务栏最左边)
     "offset_x": -4,                   # 水平吸附微调偏移（逻辑像素）
     "freeze_on_screenshot": True,     # 截屏时自动避让隐藏（优先使用 Win10/11 原生防截屏属性）
     "hide_on_fullscreen": True,       # 主屏全屏游戏/观影时自动静默隐藏，退出自动恢复
@@ -90,6 +95,9 @@ def sanitize_config(raw_cfg: dict) -> dict:
 
     if cfg.get("preferred_gpu") not in ("auto", "first"):
         cfg["preferred_gpu"] = DEFAULT_CONFIG["preferred_gpu"]
+
+    if cfg.get("dock_position") not in DOCK_POSITIONS:
+        cfg["dock_position"] = DEFAULT_CONFIG["dock_position"]
 
     for key in (
         "enable_shadow",
